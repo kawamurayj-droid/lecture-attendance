@@ -298,6 +298,8 @@
           </div>
           <div id="stop-controls" style="display:none;align-items:center;gap:8px;flex-wrap:wrap">
             <span id="auto-stop-label" style="font-size:11px;color:var(--muted)"></span>
+            <button class="btn btn-sm" id="lock-attendance-btn" onclick="lockAttendance()" style="display:none;background:#6c757d;color:#fff;font-weight:700">🔒 出席登録を締め切る</button>
+            <span id="attendance-locked-label" style="display:none;font-size:11px;color:var(--muted);background:#f0f0f0;border-radius:6px;padding:4px 10px">🔒 出席登録締切済み</span>
             <button class="btn btn-sm" id="exit-confirm-btn" onclick="startExitConfirm()" style="display:none;background:#ffc107;color:#000;font-weight:700">🚪 退室確認を開始</button>
             <button class="btn btn-sm" id="exit-confirm-active-label" style="display:none;background:#ffc10733;color:#c97a00;border:1px solid #ffc10766;cursor:default">🚪 退室確認中</button>
             <button class="btn btn-del btn-sm" onclick="stopSession()">受付終了</button>
@@ -317,7 +319,8 @@
         <div style="font-size:11px;color:#c97a00;letter-spacing:2px;margin-bottom:8px;font-weight:700">🚪 退室確認コード</div>
         <div class="code-big" id="exit-code-display">----</div>
         <div class="code-sub" style="color:#c97a00;margin-top:8px">このコードを板書・投影してください</div>
-        <div style="font-size:11px;color:#c97a00;margin-top:6px">未確認の学生は受付終了時に △ 欠席扱いになります</div>
+        <div id="exit-timer-text" style="font-size:11px;color:#c97a00;margin-top:4px"></div>
+        <div style="font-size:11px;color:#c97a00;margin-top:4px">未確認の学生は受付終了時に △ 早退扱いになります</div>
       </div>
     </div>
 
@@ -443,7 +446,8 @@
       <div style="background:#fff3cd;border:1px solid #ffc10766;border-radius:8px;padding:12px 14px;margin-bottom:14px;font-size:13px;color:#c97a00;line-height:1.6">
         先生が黒板・スクリーンに表示している<br>
         <b>退室確認コード（4桁）</b>を入力してください。<br>
-        <span style="font-size:11px">※ 未入力で退室した場合は欠席扱いになります</span>
+        <span id="exit-code-remaining" style="font-size:11px;display:block;margin-top:4px"></span>
+        <span style="font-size:11px">※ 未入力で退室した場合は早退扱いになります</span>
       </div>
       <div class="field"><label class="lbl">退室確認コード（4桁）</label>
         <input id="exit-code-input" maxlength="4" placeholder="0000" class="pin-input"
@@ -562,21 +566,9 @@ function authErrMsg(e) {
 
 async function loginWithGoogle() {
   try {
-    await auth.signInWithPopup(googleProvider);
+    await auth.signInWithRedirect(googleProvider);
   } catch (e) {
-    // ポップアップがブロックされた場合（iOS Safari・iPhoneSE等）はリダイレクトに切り替え
-    const blocked = ["auth/popup-blocked", "auth/popup-closed-by-user",
-                     "auth/cancelled-popup-request",
-                     "auth/operation-not-supported-in-this-environment"];
-    if (blocked.includes(e.code)) {
-      try {
-        await auth.signInWithRedirect(googleProvider);
-      } catch(e2) {
-        alert(authErrMsg(e2));
-      }
-    } else {
-      alert(authErrMsg(e));
-    }
+    alert(authErrMsg(e));
   }
 }
 
@@ -922,6 +914,7 @@ function openEdit(idOrNull) {
   document.getElementById("edit-err").classList.remove("show");
   document.getElementById("edit-required").value = c?.requiredSessions ?? "";
   document.getElementById("edit-late").value      = c?.lateMinutes ?? "";
+  // 不正防止設定
   updateRequiredHint();
 
   // 管理者のみ担当教員選択を表示
@@ -1051,6 +1044,7 @@ function renderSessionCode() {
   document.getElementById("code-box-inactive").style.display = active ? "none" : "";
   document.getElementById("code-box-active").style.display   = active ? ""     : "none";
 
+
   // 自動終了時刻ラベル
   if (active && ses.autoStopTime) {
     document.getElementById("auto-stop-label").textContent = `自動終了 ${ses.autoStopTime}`;
@@ -1058,10 +1052,25 @@ function renderSessionCode() {
     document.getElementById("auto-stop-label").textContent = "";
   }
 
+  // 出席登録締め切りボタン制御
+  const lockBtn          = document.getElementById("lock-attendance-btn");
+  const lockedLabel      = document.getElementById("attendance-locked-label");
+  const isLocked         = active && ses.attendanceLocked;
+  if (active && !ses.attendanceLocked) {
+    lockBtn.style.display    = "inline-flex";
+    lockedLabel.style.display = "none";
+  } else if (active && ses.attendanceLocked) {
+    lockBtn.style.display    = "none";
+    lockedLabel.style.display = "inline-flex";
+  } else {
+    lockBtn.style.display    = "none";
+    lockedLabel.style.display = "none";
+  }
+
   // 退室確認ボタン制御
-  const exitBtn       = document.getElementById("exit-confirm-btn");
+  const exitBtn         = document.getElementById("exit-confirm-btn");
   const exitActiveLabel = document.getElementById("exit-confirm-active-label");
-  const exitCodeBox   = document.getElementById("exit-code-box");
+  const exitCodeBox     = document.getElementById("exit-code-box");
   if (active && ses.exitConfirmMode) {
     // 退室確認モードON
     if (ses.exitConfirmActive) {
@@ -1126,6 +1135,27 @@ function startTimerLoop(ses) {
       document.getElementById("code-display").textContent = newCode;
       ses = { ...ses, code: newCode, codeIssuedAt: Date.now() };
     }
+
+    // 退室確認コードも60秒ごとに更新（exitCodeIssuedAt を基準）
+    if (ses.exitConfirmActive && ses.exitCodeIssuedAt) {
+      const exitElapsed   = Math.floor((now - ses.exitCodeIssuedAt) / 1000);
+      const exitRemaining = 60 - (exitElapsed % 60);
+      const exitTimerEl   = document.getElementById("exit-timer-text");
+      if (exitTimerEl) {
+        exitTimerEl.textContent = exitRemaining <= 10
+          ? `⚠️ コードがもうすぐ更新されます（${exitRemaining} 秒）`
+          : `次の更新まで ${exitRemaining} 秒`;
+      }
+      if (exitElapsed > 0 && exitElapsed % 60 === 0) {
+        const newExitCode = genCode();
+        db.ref(`activeSessions/${sessionCourseId}/exitCode`).set(newExitCode);
+        db.ref(`activeSessions/${sessionCourseId}/exitCodeIssuedAt`).set(Date.now());
+        ses = { ...ses, exitCode: newExitCode, exitCodeIssuedAt: Date.now() };
+        // 教員画面のコード表示を即時更新
+        const exitDisp = document.getElementById("exit-code-display");
+        if (exitDisp) exitDisp.textContent = newExitCode;
+      }
+    }
   };
   tick();
   timerInterval = setInterval(tick, 1000);
@@ -1155,11 +1185,19 @@ async function startSession() {
   await db.ref(`activeSessions/${sessionCourseId}`).set(data);
 }
 
+// 出席登録を締め切る
+async function lockAttendance() {
+  const ses = activeSes[sessionCourseId];
+  if (!ses) { alert("受付中のセッションがありません"); return; }
+  if (!confirm("出席登録を締め切りますか？\n締め切り後は新規の出席登録ができなくなります。\n（退室確認は引き続き受け付けます）")) return;
+  await db.ref(`activeSessions/${sessionCourseId}`).update({ attendanceLocked: true });
+}
+
 // 退室確認コードを発行して退室確認を開始
 async function startExitConfirm() {
   const ses = activeSes[sessionCourseId];
   if (!ses) { alert("受付中のセッションがありません"); return; }
-  if (!confirm("退室確認を開始しますか？\n黒板・スクリーンに表示されたコードを学生に入力させてください。\n\n※ 受付終了時、未入力の学生は△（欠席）扱いになります。")) return;
+  if (!confirm("退室確認を開始しますか？\n黒板・スクリーンに表示されたコードを学生に入力させてください。\n\n※ 受付終了時、未入力の学生は△（早退）扱いになります。")) return;
 
   const exitCode = genCode();
   await db.ref(`activeSessions/${sessionCourseId}`).update({
@@ -1249,19 +1287,25 @@ function renderAttendance(allData) {
     window._lastRecords = [];
     return;
   }
+  // 退室確認モードかどうか判定（アクティブセッション中 or 記録にexitConfirmedがあれば列を表示）
+  const hasExitConfirmData = (activeSes[sessionCourseId]?.exitConfirmMode) ||
+    records.some(([, r]) => r.exitConfirmed !== undefined);
   document.getElementById("att-body").innerHTML = `
     <table>
-      <thead><tr><th>学籍番号</th><th>登録時刻</th><th>区分</th><th>IPアドレス</th><th></th></tr></thead>
+      <thead><tr><th>学籍番号</th><th>登録時刻</th><th>区分</th>${hasExitConfirmData ? `<th>退室確認</th>` : ""}<th>IPアドレス</th><th></th></tr></thead>
       <tbody>${records.map(([rid, r]) => {
         const statusBadge =
           r.status === "late"        ? `<span class="tag tag-yellow">△ 遅刻</span>` :
           r.status === "early_leave" ? `<span class="tag tag-red">△ 早退</span>` :
                                        `<span class="tag tag-green">○ 出席</span>`;
-        const exitMark = r.exitConfirmed ? `<span style="font-size:11px;color:var(--green)">🚪✓</span>` : "";
+        const exitMark = r.exitConfirmed
+          ? `<span style="font-size:12px;color:var(--green);font-weight:600">✓ 済</span>`
+          : `<span style="font-size:12px;color:var(--muted)">―</span>`;
         return `<tr>
           <td>${esc(r.studentNo)}</td>
           <td>${fmtTime(r.time)}</td>
-          <td>${statusBadge} ${exitMark}</td>
+          <td>${statusBadge}</td>
+          ${hasExitConfirmData ? `<td>${exitMark}</td>` : ""}
           <td style="font-size:11px;color:var(--muted)">${esc(r.ip||"―")}</td>
           <td><button class="btn btn-del btn-sm" onclick="deleteRecord('${rid}')">削除</button></td>
         </tr>`;
@@ -1489,8 +1533,25 @@ function renderStudentStatus() {
   const ses = id ? activeSes[id] : null;
   if (!id)  { el.className="alert alert-info"; el.style.display="none"; el.textContent=""; renderExitConfirmCard(null, null); return; }
   el.style.display = "block";
-  if (ses)  { el.className="alert alert-info show"; el.textContent=`第${Number(ses.sessionIdx)+1}回　受付中`; }
-  else      { el.className="alert alert-err show";  el.textContent="この科目は現在受付中ではありません"; }
+  if (ses && ses.attendanceLocked) {
+    el.className="alert show"; el.style.background="#fff3cd"; el.style.color="#c97a00"; el.style.borderColor="#ffc10766";
+    el.textContent=`第${Number(ses.sessionIdx)+1}回　出席登録締切（退室確認のみ受付中）`;
+    // 出席登録フォームを非表示（ステップをリセット）
+    showStuStep(0);
+  } else if (ses) {
+    el.className="alert alert-info show"; el.style.background=""; el.style.color=""; el.style.borderColor="";
+    el.textContent=`第${Number(ses.sessionIdx)+1}回　受付中`;
+    // フォームを表示（ステップ1から）
+    if (document.getElementById("stu-step1").style.display === "none" &&
+        document.getElementById("stu-step2").style.display === "none" &&
+        document.getElementById("stu-step3").style.display === "none") {
+      showStuStep(1);
+    }
+  } else {
+    el.className="alert alert-err show"; el.style.background=""; el.style.color=""; el.style.borderColor="";
+    el.textContent="この科目は現在受付中ではありません";
+    showStuStep(0);
+  }
 
   // 受付中科目は選択肢に統合したのでカードは非表示
   document.getElementById("active-courses-card").style.display = "none";
@@ -1500,9 +1561,13 @@ function renderStudentStatus() {
 }
 
 // 退室確認カードを表示するかどうか判定・描画
+let exitCountdownInterval = null;
 function renderExitConfirmCard(courseId, ses) {
   const card = document.getElementById("exit-confirm-card");
   if (!card) return;
+
+  // タイマーをリセット
+  if (exitCountdownInterval) { clearInterval(exitCountdownInterval); exitCountdownInterval = null; }
 
   // 退室確認が有効（先生が開始ボタンを押した）かつ科目受付中の場合のみ表示
   if (!courseId || !ses || !ses.exitConfirmActive) {
@@ -1532,6 +1597,22 @@ function renderExitConfirmCard(courseId, ses) {
   if (input) input.style.display = "";
   const btn = card.querySelector(".btn");
   if (btn) btn.style.display = "";
+
+  // 退室確認コードの残り秒数を表示（コードが60秒ごとに更新されることを学生に知らせる）
+  if (ses.exitCodeIssuedAt) {
+    const updateRemaining = () => {
+      const rem = document.getElementById("exit-code-remaining");
+      if (!rem) return;
+      const elapsed   = Math.floor((Date.now() - ses.exitCodeIssuedAt) / 1000);
+      const remaining = 60 - (elapsed % 60);
+      rem.textContent = remaining <= 10
+        ? `⚠️ コードがもうすぐ更新されます（${remaining} 秒）`
+        : `コードの更新まで ${remaining} 秒`;
+      rem.style.color = remaining <= 10 ? "#c0392b" : "#c97a00";
+    };
+    updateRemaining();
+    exitCountdownInterval = setInterval(updateRemaining, 1000);
+  }
 }
 
 function onCourseSelect() {
@@ -1539,6 +1620,7 @@ function onCourseSelect() {
   document.getElementById("stu-ok").classList.remove("show");
   renderStudentStatus();
 }
+
 
 async function submitAttendance() {
   const courseId  = document.getElementById("stu-course").value;
@@ -1553,8 +1635,9 @@ async function submitAttendance() {
   if (!courseId || !studentNo || !code) { showErr("すべての項目を入力してください"); return; }
   if (!/^[0-9]{9}$/.test(studentNo)) { showErr("学籍番号は半角数字9桁で入力してください"); return; }
   const ses = activeSes[courseId];
-  if (!ses)               { showErr("この科目は現在受付中ではありません"); return; }
-  if (ses.code !== code)  { showErr("出席コードが違います"); return; }
+  if (!ses)                    { showErr("この科目は現在受付中ではありません"); return; }
+  if (ses.attendanceLocked)    { showErr("出席登録の受付は締め切られました"); return; }
+  if (ses.code !== code)       { showErr("出席コードが違います"); return; }
 
   // Cookie による端末制限チェック
   const cKey = cookieKey(courseId, Number(ses.sessionIdx));
@@ -1562,7 +1645,7 @@ async function submitAttendance() {
     showErr("この端末からはすでに出席登録済みです"); return;
   }
 
-  // IPアドレス取得（チェック前に取得しておく）
+  // IPアドレス取得
   let ip = "取得失敗";
   try {
     const ipRes = await fetch("https://api.ipify.org?format=json");
@@ -1980,7 +2063,8 @@ async function submitExitConfirm() {
 
   if (!courseId) { errEl.textContent = "科目が選択されていません"; errEl.classList.add("show"); return; }
   const ses = activeSes[courseId];
-  if (!ses || !ses.exitConfirmActive) { errEl.textContent = "退室確認はまだ開始されていません"; errEl.classList.add("show"); return; }
+  if (!ses) { errEl.textContent = "受付が終了しています。退室確認の受付時間が過ぎた可能性があります"; errEl.classList.add("show"); return; }
+  if (!ses.exitConfirmActive) { errEl.textContent = "退室確認はまだ開始されていません。先生の指示をお待ちください"; errEl.classList.add("show"); return; }
   if (!inputCode) { errEl.textContent = "退室確認コードを入力してください"; errEl.classList.add("show"); return; }
   if (ses.exitCode !== inputCode) { errEl.textContent = "退室確認コードが違います"; errEl.classList.add("show"); return; }
 
@@ -2012,8 +2096,47 @@ async function submitExitConfirm() {
     });
 
     if (!myRid) {
-      errEl.textContent = "出席登録が見つかりません。先に出席登録してください。";
-      errEl.classList.add("show"); return;
+      // 出席登録なし → 遅刻（late）として新規登録し、同時に退室確認済みにする
+      const lockRef = db.ref(`attendance_lock/${courseId}/${sessionIdx}/${myStudentNo.replace(/[.#$[\]]/g,"_")}`);
+      let alreadyExists = false;
+      let ip = "";
+      try {
+        const ipRes = await fetch("https://api.ipify.org?format=json");
+        ip = (await ipRes.json()).ip;
+      } catch(e) { ip = "取得失敗"; }
+
+      await lockRef.transaction(current => {
+        if (current !== null) { alreadyExists = true; return; }
+        return { time: new Date().toISOString(), ip };
+      });
+
+      if (alreadyExists) {
+        // lockはあるがattendanceレコードが見当たらない稀なケース（整合性エラー）
+        errEl.textContent = "登録状態を確認できませんでした。もう一度お試しください。";
+        errEl.classList.add("show"); return;
+      }
+
+      // attendance に遅刻レコードを新規作成（退室確認済みフラグも同時に付与）
+      const attRef = db.ref(`attendance/${courseId}/${sessionIdx}`);
+      const newRef = attRef.push();
+      await newRef.set({
+        studentNo: myStudentNo,
+        time: new Date().toISOString(),
+        ip,
+        status: "late",
+        exitConfirmed: true,
+      });
+
+      // cookie に記録（再送信防止）
+      setExitCookie(exitCookieKey(courseId, sessionIdx));
+      try { localStorage.setItem("stu_no", myStudentNo); } catch(e) {}
+
+      okEl.textContent = "退室確認を送信しました ✓（遅刻として記録されました）";
+      okEl.classList.add("show");
+      document.getElementById("exit-code-input").style.display = "none";
+      document.getElementById("exit-confirm-card").querySelector(".btn").style.display = "none";
+      document.getElementById("exit-code-input").value = "";
+      return;
     }
 
     await db.ref(`attendance/${courseId}/${sessionIdx}/${myRid}/exitConfirmed`).set(true);
