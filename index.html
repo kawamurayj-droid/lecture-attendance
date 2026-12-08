@@ -1091,6 +1091,17 @@ function renderSessionCode() {
     exitCodeBox.style.display   = "none";
   }
 
+  // 退室確認中は出席コードボックスを非表示（学生の混同を防ぐ）
+  const codeBoxActive = document.getElementById("code-box-active");
+  const roundLabel    = document.getElementById("session-round-label");
+  if (active && ses.exitConfirmActive) {
+    codeBoxActive.style.display = "none";
+    if (roundLabel) roundLabel.textContent = `第${Number(ses.sessionIdx)+1}回　退室確認中`;
+  } else if (active) {
+    codeBoxActive.style.display = "";
+    if (roundLabel) roundLabel.textContent = `第${Number(ses.sessionIdx)+1}回　受付コード`;
+  }
+
   stopTimerLoop();
   if (active) {
     document.getElementById("code-display").textContent = ses.code;
