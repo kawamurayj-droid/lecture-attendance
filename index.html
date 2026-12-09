@@ -1040,7 +1040,18 @@ function openSession(id) {
     currentLock = snap.val() || {};
     if (window._lastAllData) renderAttendance(window._lastAllData);
   };
-  lref.on("value", lhandler);
+  const lerr = e => {
+    console.error("attendance_lock read error", e);
+    let el = document.getElementById("lock-err");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "lock-err";
+      el.style.cssText = "padding:10px 14px;background:#ff6b6b11;border:1px solid #ff6b6b33;border-radius:8px;margin-bottom:12px;font-size:12px;color:var(--red)";
+      document.getElementById("att-body").before(el);
+    }
+    el.textContent = "退室確認の記録を読み取れません: " + (e && e.message ? e.message : e);
+  };
+  lref.on("value", lhandler, lerr);
   lockUnsubscribe = () => lref.off("value", lhandler);
 }
 
