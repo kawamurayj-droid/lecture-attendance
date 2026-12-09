@@ -1609,7 +1609,7 @@ function renderExitConfirmCard(courseId, ses) {
   }
 
   // 既に退室確認済みかどうかを localStorage で確認
-  const exitKey = exitCookieKey(courseId, Number(ses.sessionIdx));
+  const exitKey = exitCookieKey(courseId, Number(ses.sessionIdx), ses.startedAt);
   if (hasExitCookie(exitKey)) {
     // 退室確認済みのメッセージ
     card.style.display = "";
@@ -2143,11 +2143,8 @@ async function submitExitConfirm() {
         return { time: new Date().toISOString(), ip };
       });
 
-      if (alreadyExists) {
-        // lockはあるがattendanceレコードが見当たらない稀なケース（整合性エラー）
-        errEl.textContent = "登録状態を確認できませんでした。もう一度お試しください。";
-        errEl.classList.add("show"); return;
-      }
+      // alreadyExists（lockはあるが出席レコードが無い＝教員が削除した等）の場合も、
+      // そのまま遅刻レコードを作り直して退室確認を受け付ける
 
       // attendance に遅刻レコードを新規作成（退室確認済みフラグも同時に付与）
       const attRef = db.ref(`attendance/${courseId}/${sessionIdx}`);
@@ -2161,7 +2158,7 @@ async function submitExitConfirm() {
       });
 
       // cookie に記録（再送信防止）
-      setExitCookie(exitCookieKey(courseId, sessionIdx));
+      setExitCookie(exitCookieKey(courseId, sessionIdx, ses.startedAt));
       try { localStorage.setItem("stu_no", myStudentNo); } catch(e) {}
 
       okEl.textContent = "退室確認を送信しました ✓（遅刻として記録されました）";
@@ -2175,7 +2172,7 @@ async function submitExitConfirm() {
     await db.ref(`attendance/${courseId}/${sessionIdx}/${myRid}/exitConfirmed`).set(true);
 
     // cookie に記録（再送信防止）
-    setExitCookie(exitCookieKey(courseId, sessionIdx));
+    setExitCookie(exitCookieKey(courseId, sessionIdx, ses.startedAt));
 
     okEl.textContent = "退室確認を送信しました ✓";
     okEl.classList.add("show");
@@ -2188,7 +2185,8 @@ async function submitExitConfirm() {
   }
 }
 
-function exitCookieKey(courseId, idx) { return `exit_confirmed_${courseId}_${idx}`; }
+// 受付開始ごとに別のキーにする（過去の授業・テストの記録で入力欄が隠れるのを防ぐ）
+function exitCookieKey(courseId, idx, startedAt) { return `exit_confirmed_${courseId}_${idx}_${startedAt || 0}`; }
 function hasExitCookie(key) { return document.cookie.split(";").some(c => c.trim().startsWith(key + "=")); }
 function setExitCookie(key) {
   const expires = new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toUTCString();
