@@ -1040,17 +1040,7 @@ function openSession(id) {
     currentLock = snap.val() || {};
     if (window._lastAllData) renderAttendance(window._lastAllData);
   };
-  const lerr = e => {
-    console.error("attendance_lock read error", e);
-    let el = document.getElementById("lock-err");
-    if (!el) {
-      el = document.createElement("div");
-      el.id = "lock-err";
-      el.style.cssText = "padding:10px 14px;background:#ff6b6b11;border:1px solid #ff6b6b33;border-radius:8px;margin-bottom:12px;font-size:12px;color:var(--red)";
-      document.getElementById("att-body").before(el);
-    }
-    el.textContent = "退室確認の記録を読み取れません: " + (e && e.message ? e.message : e);
-  };
+  const lerr = e => { console.warn("attendance_lock read skipped", e && e.message); };
   lref.on("value", lhandler, lerr);
   lockUnsubscribe = () => lref.off("value", lhandler);
 }
@@ -1289,8 +1279,8 @@ async function downgradeUnconfirmed(courseId, sessionIdx) {
   const snap = await db.ref(`attendance/${courseId}/${sessionIdx}`).once("value");
   const records = snap.val();
   if (!records) return;
-  const lockSnap = await db.ref(`attendance_lock/${courseId}/${sessionIdx}`).once("value");
-  const locks = lockSnap.val() || {};
+  let locks = {};
+  try { locks = (await db.ref(`attendance_lock/${courseId}/${sessionIdx}`).once("value")).val() || {}; } catch(e) { /* 読み取り権限なし：attendance側の記録のみで判定 */ }
 
   const updates = {};
   Object.entries(records).forEach(([rid, r]) => {
@@ -1303,6 +1293,18 @@ async function downgradeUnconfirmed(courseId, sessionIdx) {
   });
   if (Object.keys(updates).length > 0) {
     await db.ref().update(updates);
+  }
+
+  // 学生本人の「登録履歴確認」にも早退を反映（Firebaseルールで教員の書き込みを許可している場合のみ有効）
+  const myUpdates = {};
+  Object.entries(records).forEach(([rid, r]) => {
+    if (updates[`attendance/${courseId}/${sessionIdx}/${rid}/status`] && r.uid) {
+      myUpdates[`myAttendance/${r.uid}/${courseId}/${sessionIdx}/status`] = "early_leave";
+    }
+  });
+  if (Object.keys(myUpdates).length > 0) {
+    try { await db.ref().update(myUpdates); }
+    catch(e) { console.warn("myAttendance update skipped", e && e.message); }
   }
 }
 
@@ -1415,7 +1417,7 @@ function exportUPCSV() {
     const isValid = !isNaN(d.getTime());
     const dd = isValid ? d : new Date();
     const implDate = `${dd.getFullYear()}/${dd.getMonth()+1}/${dd.getDate()}`;
-    const upStatus = r.status === "late" ? "2" : r.status === "early_leave" ? "3" : "0"; // 0:出席 2:遅刻 3:欠席（早退）
+    const upStatus = r.status === "late" ? "2" : r.status === "early_leave" ? "1" : "0"; // 0:出席 1:早退 2:遅刻 3:欠席
     return `${courseCode},${course.name},${r.studentNo},,,,${implDate},${period},${upStatus}`;
   });
 
@@ -1749,8 +1751,9 @@ async function submitAttendance() {
     // 本データを保存（教員向け出席一覧・CSV用）
     const attRef  = db.ref(`attendance/${courseId}/${Number(ses.sessionIdx)}`);
     const newRef  = attRef.push();
-    const record  = { studentNo, time: new Date().toISOString(), ip, status };
+    const record  = { studentNo, time: new Date().toISOString(), ip, status, ...(currentUser ? { uid: currentUser.uid } : {}) };
     await newRef.set(record);
+    try { localStorage.setItem(`rid_${courseId}_${Number(ses.sessionIdx)}_${ses.startedAt||0}`, newRef.key); } catch(e) {}
 
     // 自分の出席履歴にも保存（学生が自分のデータのみ参照できるパス）
     if (currentUser) {
@@ -2154,40 +2157,41 @@ async function submitExitConfirm() {
     errEl.classList.add("show"); return;
   }
 
-  // 学生は attendance を読めないため、出席登録と同じ attendance_lock に退室確認を記録する
+  // 学生は attendance を読めないので、出席登録時に保存した自分のレコードIDへ直接書き込む
   try {
-    const lockRef = db.ref(`attendance_lock/${courseId}/${sessionIdx}/${myStudentNo.replace(/[.#$[\]]/g,"_")}`);
+    const ridKey = `rid_${courseId}_${sessionIdx}_${ses.startedAt||0}`;
+    let myRid = "";
+    try { myRid = localStorage.getItem(ridKey) || ""; } catch(e) {}
+
     let createdNow = false;
-    let ip = "";
-    try {
-      const ipRes = await fetch("https://api.ipify.org?format=json");
-      ip = (await ipRes.json()).ip;
-    } catch(e) { ip = "取得失敗"; }
-
-    await lockRef.transaction(current => {
-      createdNow = (current === null);
-      if (current === null) {
-        // 出席登録なし → 退室確認のみ：遅刻として新規登録
-        return { time: new Date().toISOString(), ip, exitConfirmed: true };
-      }
-      return { ...current, exitConfirmed: true };
-    });
-
-    if (createdNow) {
-      // 出席登録なしの学生：遅刻レコードを作成（出席登録と同じ項目）
-      const nowIso = new Date().toISOString();
-      await db.ref(`attendance/${courseId}/${sessionIdx}`).push().set({
-        studentNo: myStudentNo, time: nowIso, ip, status: "late",
+    if (myRid) {
+      await db.ref(`attendance/${courseId}/${sessionIdx}/${myRid}/exitConfirmed`).set(true);
+    } else {
+      // 自分のレコードIDが分からない：lockで出席登録済みかを判定
+      const lockRef = db.ref(`attendance_lock/${courseId}/${sessionIdx}/${myStudentNo.replace(/[.#$[\]]/g,"_")}`);
+      let ip = "";
+      try { ip = (await (await fetch("https://api.ipify.org?format=json")).json()).ip; } catch(e) { ip = "取得失敗"; }
+      await lockRef.transaction(current => {
+        createdNow = (current === null);
+        if (current === null) return { time: new Date().toISOString(), ip, exitConfirmed: true };
+        return { ...current, exitConfirmed: true };
       });
-      if (currentUser) {
-        try {
-          await db.ref(`myAttendance/${currentUser.uid}/${courseId}/${sessionIdx}`).update({
-            studentNo: myStudentNo,
-            courseName: courses[courseId]?.name || courseId,
-            totalSessions: courses[courseId]?.sessions || 0,
-            time: nowIso, status: "late",
-          });
-        } catch(e) {}
+      if (createdNow) {
+        // 出席登録なし → 遅刻として新規登録（退室確認済み）
+        const nowIso = new Date().toISOString();
+        const newRef = db.ref(`attendance/${courseId}/${sessionIdx}`).push();
+        await newRef.set({ studentNo: myStudentNo, time: nowIso, ip, status: "late", exitConfirmed: true, ...(currentUser ? { uid: currentUser.uid } : {}) });
+        try { localStorage.setItem(ridKey, newRef.key); } catch(e) {}
+        if (currentUser) {
+          try {
+            await db.ref(`myAttendance/${currentUser.uid}/${courseId}/${sessionIdx}`).update({
+              studentNo: myStudentNo,
+              courseName: courses[courseId]?.name || courseId,
+              totalSessions: courses[courseId]?.sessions || 0,
+              time: nowIso, status: "late",
+            });
+          } catch(e) {}
+        }
       }
     }
 
