@@ -610,6 +610,8 @@ let sessionCourseId = null;
 let sessionSelIdx   = 0;
 let timerInterval   = null;
 let attUnsubscribe  = null;
+let lockUnsubscribe = null;
+let currentLock     = {}; // attendance_lock/{courseId}（退室確認の記録を含む）
 
 // ── Firebase 購読（ログイン確認後に一度だけ開始） ──────────────────
 // courses・activeSessions は学生・教員共通
@@ -699,6 +701,7 @@ function goBack() {
              : "home";
   stopTimerLoop();
   if (attUnsubscribe) { attUnsubscribe(); attUnsubscribe = null; }
+  if (lockUnsubscribe) { lockUnsubscribe(); lockUnsubscribe = null; }
   showPage(dest);
 }
 
@@ -1028,6 +1031,23 @@ function openSession(id) {
   };
   ref.on("value", handler);
   attUnsubscribe = () => ref.off("value", handler);
+
+  // 退室確認は attendance_lock に記録されるので併せて購読
+  if (lockUnsubscribe) lockUnsubscribe();
+  currentLock = {};
+  const lref = db.ref(`attendance_lock/${id}`);
+  const lhandler = snap => {
+    currentLock = snap.val() || {};
+    if (window._lastAllData) renderAttendance(window._lastAllData);
+  };
+  lref.on("value", lhandler);
+  lockUnsubscribe = () => lref.off("value", lhandler);
+}
+
+function isExitConfirmed(idx, r) {
+  if (r.exitConfirmed) return true;
+  const key = String(r.studentNo).replace(/[.#$[\]]/g, "_");
+  return !!(currentLock && currentLock[idx] && currentLock[idx][key] && currentLock[idx][key].exitConfirmed);
 }
 
 function renderSessionCourse() {
@@ -1258,11 +1278,15 @@ async function downgradeUnconfirmed(courseId, sessionIdx) {
   const snap = await db.ref(`attendance/${courseId}/${sessionIdx}`).once("value");
   const records = snap.val();
   if (!records) return;
+  const lockSnap = await db.ref(`attendance_lock/${courseId}/${sessionIdx}`).once("value");
+  const locks = lockSnap.val() || {};
 
   const updates = {};
   Object.entries(records).forEach(([rid, r]) => {
+    const key = String(r.studentNo).replace(/[.#$[\]]/g, "_");
+    const confirmed = r.exitConfirmed || (locks[key] && locks[key].exitConfirmed);
     // present（○出席）で退室確認未入力の学生のみ対象（遅刻は元から△なので除外）
-    if (r.status === "present" && !r.exitConfirmed) {
+    if (r.status === "present" && !confirmed) {
       updates[`attendance/${courseId}/${sessionIdx}/${rid}/status`] = "early_leave";
     }
   });
@@ -1322,7 +1346,7 @@ function renderAttendance(allData) {
   }
   // 退室確認モードかどうか判定（アクティブセッション中 or 記録にexitConfirmedがあれば列を表示）
   const hasExitConfirmData = (activeSes[sessionCourseId]?.exitConfirmMode) ||
-    records.some(([, r]) => r.exitConfirmed !== undefined);
+    records.some(([, r]) => isExitConfirmed(sessionSelIdx, r));
   document.getElementById("att-body").innerHTML = `
     <table>
       <thead><tr><th>学籍番号</th><th>登録時刻</th><th>区分</th>${hasExitConfirmData ? `<th>退室確認</th>` : ""}<th>IPアドレス</th><th></th></tr></thead>
@@ -1331,7 +1355,7 @@ function renderAttendance(allData) {
           r.status === "late"        ? `<span class="tag tag-yellow">△ 遅刻</span>` :
           r.status === "early_leave" ? `<span class="tag tag-red">△ 早退</span>` :
                                        `<span class="tag tag-green">○ 出席</span>`;
-        const exitMark = r.exitConfirmed
+        const exitMark = isExitConfirmed(sessionSelIdx, r)
           ? `<span style="font-size:12px;color:var(--green);font-weight:600">✓ 済</span>`
           : `<span style="font-size:12px;color:var(--muted)">―</span>`;
         return `<tr>
@@ -1344,7 +1368,7 @@ function renderAttendance(allData) {
         </tr>`;
       }).join("")}</tbody>
     </table>`;
-  window._lastRecords = records.map(([,r]) => r);
+  window._lastRecords = records.map(([,r]) => ({ ...r, exitConfirmed: isExitConfirmed(sessionSelIdx, r) }));
 }
 
 async function deleteRecord(rid) {
@@ -2119,62 +2143,49 @@ async function submitExitConfirm() {
     errEl.classList.add("show"); return;
   }
 
-  // attendance から自分のレコードを検索して exitConfirmed を書き込む
+  // 学生は attendance を読めないため、出席登録と同じ attendance_lock に退室確認を記録する
   try {
-    const attSnap = await db.ref(`attendance/${courseId}/${sessionIdx}`).once("value");
-    const records = attSnap.val() || {};
-    let myRid = null;
-    Object.entries(records).forEach(([rid, r]) => {
-      if (r.studentNo === myStudentNo) myRid = rid;
+    const lockRef = db.ref(`attendance_lock/${courseId}/${sessionIdx}/${myStudentNo.replace(/[.#$[\]]/g,"_")}`);
+    let createdNow = false;
+    let ip = "";
+    try {
+      const ipRes = await fetch("https://api.ipify.org?format=json");
+      ip = (await ipRes.json()).ip;
+    } catch(e) { ip = "取得失敗"; }
+
+    await lockRef.transaction(current => {
+      createdNow = (current === null);
+      if (current === null) {
+        // 出席登録なし → 退室確認のみ：遅刻として新規登録
+        return { time: new Date().toISOString(), ip, exitConfirmed: true };
+      }
+      return { ...current, exitConfirmed: true };
     });
 
-    if (!myRid) {
-      // 出席登録なし → 遅刻（late）として新規登録し、同時に退室確認済みにする
-      const lockRef = db.ref(`attendance_lock/${courseId}/${sessionIdx}/${myStudentNo.replace(/[.#$[\]]/g,"_")}`);
-      let alreadyExists = false;
-      let ip = "";
-      try {
-        const ipRes = await fetch("https://api.ipify.org?format=json");
-        ip = (await ipRes.json()).ip;
-      } catch(e) { ip = "取得失敗"; }
-
-      await lockRef.transaction(current => {
-        if (current !== null) { alreadyExists = true; return; }
-        return { time: new Date().toISOString(), ip };
+    if (createdNow) {
+      // 出席登録なしの学生：遅刻レコードを作成（出席登録と同じ項目）
+      const nowIso = new Date().toISOString();
+      await db.ref(`attendance/${courseId}/${sessionIdx}`).push().set({
+        studentNo: myStudentNo, time: nowIso, ip, status: "late",
       });
-
-      // alreadyExists（lockはあるが出席レコードが無い＝教員が削除した等）の場合も、
-      // そのまま遅刻レコードを作り直して退室確認を受け付ける
-
-      // attendance に遅刻レコードを新規作成（退室確認済みフラグも同時に付与）
-      const attRef = db.ref(`attendance/${courseId}/${sessionIdx}`);
-      const newRef = attRef.push();
-      await newRef.set({
-        studentNo: myStudentNo,
-        time: new Date().toISOString(),
-        ip,
-        status: "late",
-        exitConfirmed: true,
-      });
-
-      // cookie に記録（再送信防止）
-      setExitCookie(exitCookieKey(courseId, sessionIdx, ses.startedAt));
-      try { localStorage.setItem("stu_no", myStudentNo); } catch(e) {}
-
-      okEl.textContent = "退室確認を送信しました ✓（遅刻として記録されました）";
-      okEl.classList.add("show");
-      document.getElementById("exit-code-input").style.display = "none";
-      document.getElementById("exit-confirm-card").querySelector(".btn").style.display = "none";
-      document.getElementById("exit-code-input").value = "";
-      return;
+      if (currentUser) {
+        try {
+          await db.ref(`myAttendance/${currentUser.uid}/${courseId}/${sessionIdx}`).update({
+            studentNo: myStudentNo,
+            courseName: courses[courseId]?.name || courseId,
+            totalSessions: courses[courseId]?.sessions || 0,
+            time: nowIso, status: "late",
+          });
+        } catch(e) {}
+      }
     }
 
-    await db.ref(`attendance/${courseId}/${sessionIdx}/${myRid}/exitConfirmed`).set(true);
-
-    // cookie に記録（再送信防止）
     setExitCookie(exitCookieKey(courseId, sessionIdx, ses.startedAt));
+    try { localStorage.setItem("stu_no", myStudentNo); } catch(e) {}
 
-    okEl.textContent = "退室確認を送信しました ✓";
+    okEl.textContent = createdNow
+      ? "退室確認を送信しました ✓（出席登録がなかったため遅刻として記録されました）"
+      : "退室確認を送信しました ✓";
     okEl.classList.add("show");
     document.getElementById("exit-code-input").style.display = "none";
     document.getElementById("exit-confirm-card").querySelector(".btn").style.display = "none";
@@ -2185,7 +2196,6 @@ async function submitExitConfirm() {
   }
 }
 
-// 受付開始ごとに別のキーにする（過去の授業・テストの記録で入力欄が隠れるのを防ぐ）
 function exitCookieKey(courseId, idx, startedAt) { return `exit_confirmed_${courseId}_${idx}_${startedAt || 0}`; }
 function hasExitCookie(key) { return document.cookie.split(";").some(c => c.trim().startsWith(key + "=")); }
 function setExitCookie(key) {
