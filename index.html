@@ -4,10 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>講義出席管理システム</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-app-compat.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-database-compat.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-auth-compat.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-functions-compat.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-functions-compat.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
@@ -510,7 +510,10 @@ auth.getRedirectResult().then(result => {
     auth.signOut();
     alert("NBUのGoogleアカウントでログインしてください");
   }
-}).catch(() => {});
+}).catch(e => {
+  console.error("getRedirectResult error", e);
+  if (e && e.code && e.code !== "auth/no-auth-event") alert(authErrMsg(e));
+});
 
 
 
@@ -565,9 +568,28 @@ function authErrMsg(e) {
 }
 
 async function loginWithGoogle() {
+  // LINE/Instagram等のアプリ内ブラウザはGoogleログインが通らないため案内する
+  if (/Line\/|FBAN|FBAV|Instagram|MicroMessenger/i.test(navigator.userAgent)) {
+    alert("アプリ内ブラウザではログインできません。\nSafariまたはChromeで開き直してください。");
+    return;
+  }
   try {
-    await auth.signInWithRedirect(googleProvider);
+    // ポップアップ方式を優先（リダイレクト方式はSafari/新しいChromeで結果が失われることがある）
+    const result = await auth.signInWithPopup(googleProvider);
+    if (result?.user && !result.user.email.endsWith("@nbu.ac.jp")) {
+      await auth.signOut();
+      alert("NBUのGoogleアカウントでログインしてください");
+    }
   } catch (e) {
+    if (e.code === "auth/popup-blocked" ||
+        e.code === "auth/operation-not-supported-in-this-environment" ||
+        e.code === "auth/web-storage-unsupported") {
+      // ポップアップが使えない環境のみリダイレクト方式にフォールバック
+      try { await auth.signInWithRedirect(googleProvider); }
+      catch (e2) { alert(authErrMsg(e2)); }
+      return;
+    }
+    if (e.code === "auth/popup-closed-by-user" || e.code === "auth/cancelled-popup-request") return;
     alert(authErrMsg(e));
   }
 }
